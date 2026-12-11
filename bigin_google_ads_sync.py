@@ -17,6 +17,15 @@ motivo), antes de escrever também é checado se o "ID Transaction" já
 existe entre as linhas atuais da planilha -- nesse caso a linha é
 pulada mesmo que o estado local não soubesse dela.
 
+Formato do que é gravado (para o Google Ads importar sem erro):
+  - Conversion Phone: +55DDDNÚMERO (normalize_phone)
+  - Conversion Value: texto com ponto decimal, ex. "80.90" (format_amount);
+    gravado com value_input_option="RAW" porque a planilha está em português
+    e mostraria "80,9", que o Google Ads rejeita
+  - Um só identificador de clique por linha (split_click_ids)
+  - "python bigin_google_ads_sync.py --repair [--dry-run]" corrige as linhas
+    que já estão na planilha
+
 Requer:
   pip install gspread google-auth requests
 
@@ -31,6 +40,7 @@ Variáveis de ambiente esperadas (Secrets no GitHub Actions):
 
 import json
 import os
+import re
 import sys
 from datetime import datetime
 
@@ -65,6 +75,14 @@ COQL_QUERY = (
 )
 
 JUNK_VALUES = {"papap", "aaad", "teste", "test", "n/a", "-"}
+
+# gclid real: letras, números, "_" e "-", com mais de 20 caracteres.
+GCLID_RE = re.compile(r"^[A-Za-z0-9_-]{20,}$")
+# Hash tipo SHA-256 (64 caracteres hexadecimais, às vezes com 1-2 caracteres
+# na frente) -- apareceu uma vez na planilha no lugar do gclid ("3z67...") e
+# não é um identificador de clique válido. gclids reais misturam maiúsculas e
+# minúsculas; um texto todo em minúsculas e hexadecimal é hash.
+HEX_HASH_RE = re.compile(r"^[0-9a-z]{0,2}[0-9a-f]{64}$")
 
 
 def load_state():
@@ -114,7 +132,71 @@ def is_valid_gclid(value):
     if not value:
         return False
     value = str(value).strip()
-    return value.lower() not in JUNK_VALUES
+    if value.lower() in JUNK_VALUES:
+        return False
+    if HEX_HASH_RE.match(value) or value == value.lower():
+        return False
+    return bool(GCLID_RE.match(value))
+
+
+def split_click_ids(deal):
+    """Devolve (gclid, gbraid, wbraid) com UM só identificador de clique.
+
+    O Google Ads aceita apenas um identificador por linha. Regras:
+      - ID_ADS que começa com "0A" é um GBRAID (iOS) guardado no campo de gclid.
+      - Se houver gclid, ele vence e GBRAID/WBRAID ficam em branco.
+      - Sem gclid, usa GBRAID; sem GBRAID, usa WBRAID.
+    """
+    raw = (deal.get("ID_ADS") or "").strip()
+    gbraid = (deal.get("gbraid") or "").strip()
+    wbraid = (deal.get("wbraid") or "").strip()
+    gclid = ""
+    if raw.startswith("0A"):
+        gbraid = gbraid or raw
+    elif raw.startswith("1A"):
+        wbraid = wbraid or raw
+    else:
+        gclid = raw
+    if gclid:
+        return gclid, "", ""
+    if gbraid:
+        return "", gbraid, ""
+    return "", "", wbraid
+
+
+def normalize_phone(value):
+    """Telefone no formato E.164 do Brasil: +55DDDNÚMERO (só dígitos após o +).
+
+    Aceita "(48) 99159-3428", "48991593428", "5548991593428", "+55 48 ...",
+    "048 9...". Devolve "" quando não dá para formar um número brasileiro
+    válido (10 dígitos fixo ou 11 dígitos celular, com DDD de 11 a 99).
+    """
+    digits = re.sub(r"\D", "", str(value or ""))
+    if digits.startswith("00"):
+        digits = digits[2:]
+    if digits.startswith("55") and len(digits) in (12, 13):
+        digits = digits[2:]
+    if digits.startswith("0") and len(digits) in (11, 12):
+        digits = digits[1:]  # zero de operadora/interurbano: 048...
+    if len(digits) not in (10, 11):
+        return ""
+    ddd = int(digits[:2])
+    if ddd < 11 or ddd > 99:
+        return ""
+    if len(digits) == 11 and digits[2] != "9":
+        return ""
+    return "+55" + digits
+
+
+def format_amount(value):
+    """Valor como TEXTO com ponto decimal ("80.90").
+
+    A planilha está em português (Brasil): um número gravado nela aparece
+    como "80,9", e o Google Ads lê o valor exibido, não o número interno --
+    por isso a importação falhava. Gravar como texto com ponto evita o
+    problema, independente da região da planilha.
+    """
+    return f"{parse_amount(value):.2f}"
 
 
 def is_google_ads_deal(deal):
@@ -164,25 +246,30 @@ def build_row(deal):
     conversion_time = dt.strftime("%Y-%m-%d %H:%M:%S%z")
     conversion_time = conversion_time[:-2] + ":" + conversion_time[-2:]  # -0300 -> -03:00
 
-    phone = deal.get("Telefone_do_Contato") or deal.get("Telefone") or ""
-    email = deal.get("E_mail") or ""
+    phone = normalize_phone(
+        deal.get("Telefone_do_Contato") or deal.get("Telefone") or ""
+    )
+    email = (deal.get("E_mail") or "").strip().lower()
+    gclid, gbraid, wbraid = split_click_ids(deal)
 
     return [
         conversion_time,
         deal["id"],
-        deal["ID_ADS"],
+        gclid,
         CONVERSION_NAME,
         phone,
         email,
-        parse_amount(deal.get("Amount")),
+        format_amount(deal.get("Amount")),
         "BRL",
-        deal.get("gbraid") or "",
-        deal.get("wbraid") or "",
+        gbraid,
+        wbraid,
         "",  # Endereço IP -- não capturado no Bigin hoje
     ]
 
 
 def open_worksheet(gc):
+    import gspread
+
     sh = gc.open_by_key(GOOGLE_SHEET_ID)
     try:
         ws = sh.worksheet(GOOGLE_SHEET_TAB)
@@ -234,12 +321,66 @@ def write_to_sheet(rows):
         )
 
     if rows_to_write:
-        ws.append_rows(rows_to_write, value_input_option="USER_ENTERED")
+        # RAW: grava exatamente o texto enviado. Com USER_ENTERED a planilha
+        # (região Brasil) convertia "80.90" em número e exibia "80,9", e o
+        # telefone "+55..." podia virar fórmula.
+        ws.append_rows(rows_to_write, value_input_option="RAW")
     return len(rows_to_write)
+
+
+def clean_existing_row(row):
+    """Versão limpa de uma linha que já está na planilha (11 colunas).
+
+    - telefone no formato +55...
+    - valor como texto com ponto decimal
+    - um só identificador de clique (gclid vence GBRAID/WBRAID)
+    """
+    row = list(row) + [""] * (len(HEADER) - len(row))
+    row = row[: len(HEADER)]
+    row[4] = normalize_phone(row[4])
+    row[6] = format_amount(row[6])
+    if row[2].strip():
+        row[8] = ""
+        row[9] = ""
+    elif row[8].strip():
+        row[9] = ""
+    return row
+
+
+def repair_sheet(dry_run):
+    """Corrige as linhas já existentes (rodar com --repair [--dry-run])."""
+    import gspread
+    from google.oauth2.service_account import Credentials
+
+    creds_info = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
+    creds = Credentials.from_service_account_info(
+        creds_info, scopes=["https://www.googleapis.com/auth/spreadsheets"]
+    )
+    ws = open_worksheet(gspread.authorize(creds))
+    values = ws.get_all_values()
+    changed = []
+    for i, row in enumerate(values[1:], start=2):
+        if not any(row):
+            continue
+        cleaned = clean_existing_row(row)
+        if cleaned != (list(row) + [""] * len(HEADER))[: len(HEADER)]:
+            changed.append((i, cleaned))
+    print(f"Linhas a corrigir: {len(changed)} de {len(values) - 1}")
+    if dry_run or not changed:
+        print("[--dry-run] Nada foi escrito." if dry_run else "Nada a corrigir.")
+        return
+    ws.batch_update(
+        [{"range": f"A{i}:K{i}", "values": [cleaned]} for i, cleaned in changed],
+        value_input_option="RAW",
+    )
+    print("Planilha corrigida.")
 
 
 def main():
     dry_run = "--dry-run" in sys.argv
+    if "--repair" in sys.argv:
+        repair_sheet(dry_run)
+        return
     state = load_state()
     synced = set(state["synced_ids"])
 
