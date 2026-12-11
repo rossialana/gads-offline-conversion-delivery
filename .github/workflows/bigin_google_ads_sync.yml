@@ -4,7 +4,13 @@ name: Sync Bigin -> Google Ads (Sheets)
 on:
   schedule:
     - cron: "0 */3 * * *" # a cada 3 horas
-  workflow_dispatch: {} # permite rodar manualmente pelo botão "Run workflow"
+  workflow_dispatch: # permite rodar manualmente pelo botão "Run workflow"
+    inputs:
+      modo:
+        description: "sync = envia vendas novas; repair = corrige telefone/valor/ID de clique das linhas já existentes; repair-dry = só mostra o que mudaria"
+        type: choice
+        default: sync
+        options: [sync, repair, repair-dry]
 
 permissions:
   contents: write
@@ -27,7 +33,12 @@ jobs:
           BIGIN_CLIENT_SECRET: ${{ secrets.BIGIN_CLIENT_SECRET }}
           BIGIN_REFRESH_TOKEN: ${{ secrets.BIGIN_REFRESH_TOKEN }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-        run: python bigin_google_ads_sync.py
+        run: |
+          case "${{ github.event.inputs.modo }}" in
+            repair)     python bigin_google_ads_sync.py --repair ;;
+            repair-dry) python bigin_google_ads_sync.py --repair --dry-run ;;
+            *)          python bigin_google_ads_sync.py ;;
+          esac
 
       - name: Salvar estado atualizado no repositório (evita duplicar conversão)
         if: always()
